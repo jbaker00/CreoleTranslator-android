@@ -1,5 +1,7 @@
 package com.creole.translator.ui
 
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
@@ -12,12 +14,21 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.creole.translator.BuildConfig
+import com.creole.translator.data.AnalyticsManager
 import com.google.android.gms.ads.AdListener
 import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
@@ -59,12 +70,79 @@ fun BannerAd(modifier: Modifier = Modifier) {
     }
 }
 
+/** Owns one AdView's load state: first load waits for SDK init, failures retry
+ * with backoff instead of leaving the strip empty for the rest of the screen. */
+private class BannerController {
+    var adView: AdView? = null
+    var loaded = false
+    var attempt = 0
+    private val handler = Handler(Looper.getMainLooper())
+    private var pendingRetry: Runnable? = null
+
+    fun requestLoad() {
+        val view = adView ?: return
+        if (loaded) return
+        view.loadAd(AdRequests.build())
+    }
+
+    fun onLoaded(size: AdSize) {
+        loaded = true
+        attempt = 0
+        cancelRetry()
+        Log.d("BannerAd", "Loaded adaptive banner ${size.width}x${size.height}")
+    }
+
+    fun onFailed(error: LoadAdError) {
+        loaded = false
+        attempt++
+        Log.w("BannerAd", "Failed to load (attempt $attempt): ${error.message} code=${error.code}")
+        AnalyticsManager.logAdLoadFailed("banner", error.code, attempt)
+        cancelRetry()
+        val retry = Runnable { requestLoad() }
+        pendingRetry = retry
+        handler.postDelayed(retry, AdRetryBackoff.delayForAttempt(attempt))
+    }
+
+    fun sizeChanged() {
+        loaded = false
+        cancelRetry()
+    }
+
+    fun cancelRetry() {
+        pendingRetry?.let { handler.removeCallbacks(it) }
+        pendingRetry = null
+    }
+}
+
 @Composable
 private fun AdaptiveBanner() {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     // Width in dp for adaptive sizing (screen width minus window insets is handled by scaffold)
     val screenWidthDp = configuration.screenWidthDp
+    // MobileAds.initialize runs after the UMP consent flow; loading before it
+    // completes is a wasted request, so the first load waits for the signal.
+    val adsReady by ConsentManager.adsReady.collectAsState()
+    val controller = remember { BannerController() }
+
+    // AdView.resume/pause keep the webview's timers tied to the activity, and
+    // destroy() releases it — Google's docs require all three.
+    DisposableEffect(context) {
+        val lifecycle = (context as? LifecycleOwner)?.lifecycle
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> controller.adView?.resume()
+                Lifecycle.Event.ON_PAUSE -> controller.adView?.pause()
+                else -> Unit
+            }
+        }
+        lifecycle?.addObserver(observer)
+        onDispose { lifecycle?.removeObserver(observer) }
+    }
+
+    LaunchedEffect(adsReady) {
+        if (adsReady) controller.requestLoad()
+    }
 
     AndroidView(
         modifier = Modifier.fillMaxWidth(),
@@ -75,15 +153,13 @@ private fun AdaptiveBanner() {
                 )
                 setAdSize(adaptiveSize)
                 adUnitId = BANNER_AD_UNIT_ID
+                controller.adView = this
                 adListener = object : AdListener() {
-                    override fun onAdFailedToLoad(error: LoadAdError) {
-                        Log.w("BannerAd", "Failed to load: ${error.message} code=${error.code}")
-                    }
-                    override fun onAdLoaded() {
-                        Log.d("BannerAd", "Loaded adaptive banner ${adaptiveSize.width}x${adaptiveSize.height}")
-                    }
+                    override fun onAdFailedToLoad(error: LoadAdError) = controller.onFailed(error)
+                    override fun onAdLoaded() = controller.onLoaded(adaptiveSize)
                 }
-                loadAd(AdRequests.build())
+                // No loadAd here — LaunchedEffect above fires the first load
+                // once the SDK is initialized, then only retries reload.
             }
         },
         update = { adView ->
@@ -92,9 +168,15 @@ private fun AdaptiveBanner() {
                 context, screenWidthDp
             )
             if (adView.adSize?.width != adaptiveSize.width || adView.adSize?.height != adaptiveSize.height) {
+                controller.sizeChanged()
                 adView.setAdSize(adaptiveSize)
-                adView.loadAd(AdRequests.build())
+                if (adsReady) adView.loadAd(AdRequests.build())
             }
+        },
+        onRelease = { adView ->
+            controller.cancelRetry()
+            controller.adView = null
+            adView.destroy()
         }
     )
 }

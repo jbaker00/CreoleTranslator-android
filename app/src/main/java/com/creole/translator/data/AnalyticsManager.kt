@@ -136,6 +136,21 @@ object AnalyticsManager {
         logEvent("interstitial_skipped", Bundle().apply { putString("reason", reason) })
     }
 
+    /**
+     * An ad failed to load. [format] is banner/interstitial/rewarded, [code]
+     * is the GMA error code (1=invalid request, 2=network, 3=no fill, ...),
+     * [attempt] counts consecutive failures since the last successful load.
+     * Compare against AdMob match rate when Android revenue looks wrong.
+     */
+    fun logAdLoadFailed(format: String, code: Int, attempt: Int) {
+        val p = Bundle().apply {
+            putString("format", format)
+            putInt("code", code)
+            putInt("attempt", attempt)
+        }
+        logEvent("ad_load_failed", p)
+    }
+
     fun logRewardedUnlock(via: String, voice: String) {
         val p = Bundle().apply {
             putString("via", via) // rewarded_ad, no_fill, present_failed

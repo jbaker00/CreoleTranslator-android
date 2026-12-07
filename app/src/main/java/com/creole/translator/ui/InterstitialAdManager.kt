@@ -2,6 +2,8 @@ package com.creole.translator.ui
 
 import android.app.Activity
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import com.google.android.gms.ads.AdError
 import com.google.android.gms.ads.FullScreenContentCallback
@@ -14,7 +16,7 @@ import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 // Shows an interstitial ad every INTERSTITIAL_INTERVAL successful translations,
 // capped per session and spaced by a minimum time gap so rapid translators
 // aren't hit with back-to-back full-screen ads. Mirrors iOS InterstitialAdManager.swift.
-class InterstitialAdManager(private val context: Context) {
+class InterstitialAdManager(context: Context) {
 
     companion object {
         const val INTERSTITIAL_INTERVAL = 4
@@ -30,13 +32,17 @@ class InterstitialAdManager(private val context: Context) {
         private val AD_UNIT_ID = if (BuildConfig.DEBUG) TEST_AD_UNIT_ID else PROD_AD_UNIT_ID
     }
 
+    private val appContext = context.applicationContext
+    private val handler = Handler(Looper.getMainLooper())
     private var interstitialAd: InterstitialAd? = null
+    private var translationCount = 0
     private var translationsSinceLastShow = 0
     private var shownThisSession = 0
+    private var consecutiveFailures = 0
     private var lastShownAtMs: Long? = null
     private var backgroundedAtMs: Long? = null
 
-    init { preload() }
+    init { preloadWhenReady() }
 
     fun appBackgrounded() {
         backgroundedAtMs = SystemClock.elapsedRealtime()
@@ -56,6 +62,7 @@ class InterstitialAdManager(private val context: Context) {
      * a skipped opportunity retries on the next translation.
      */
     fun translationCompleted(activity: Activity, isSpeaking: Boolean) {
+        translationCount++
         translationsSinceLastShow++
         val spacedOut = lastShownAtMs?.let {
             SystemClock.elapsedRealtime() - it >= MIN_MS_BETWEEN_SHOWS
@@ -77,13 +84,25 @@ class InterstitialAdManager(private val context: Context) {
         showIfReady(activity)
     }
 
+    /** First load waits for MobileAds.initialize (after the UMP consent flow). */
+    private fun preloadWhenReady() {
+        if (interstitialAd != null) return
+        if (!ConsentManager.isAdsInitialized()) {
+            handler.postDelayed({ preloadWhenReady() }, AdRetryBackoff.BASE_DELAY_MS)
+            return
+        }
+        preload()
+    }
+
     private fun preload() {
+        if (interstitialAd != null) return
         InterstitialAd.load(
-            context,
+            appContext,
             AD_UNIT_ID,
             AdRequests.build(),
             object : InterstitialAdLoadCallback() {
                 override fun onAdLoaded(ad: InterstitialAd) {
+                    consecutiveFailures = 0
                     interstitialAd = ad
                     ad.fullScreenContentCallback = object : FullScreenContentCallback() {
                         // Count only when the ad actually reaches the screen, so a
@@ -91,27 +110,35 @@ class InterstitialAdManager(private val context: Context) {
                         override fun onAdShowedFullScreenContent() {
                             shownThisSession++
                             translationsSinceLastShow = 0
-                            AnalyticsManager.logInterstitialShown(translationsSinceLastShow, shownThisSession)
+                            AnalyticsManager.logInterstitialShown(translationCount, shownThisSession)
                             lastShownAtMs = SystemClock.elapsedRealtime()
                         }
                         override fun onAdDismissedFullScreenContent() {
                             interstitialAd = null
-                            preload()
+                            preloadWhenReady()
                         }
                         override fun onAdFailedToShowFullScreenContent(error: AdError) {
                             interstitialAd = null
-                            preload()
+                            preloadWhenReady()
                         }
                     }
                 }
                 override fun onAdFailedToLoad(error: LoadAdError) {
                     interstitialAd = null
+                    consecutiveFailures++
+                    AnalyticsManager.logAdLoadFailed("interstitial", error.code, consecutiveFailures)
+                    // Without a retry the next due slot (up to 4 translations
+                    // away) is lost too; back off so a dead unit doesn't spin.
+                    handler.postDelayed(
+                        { preloadWhenReady() },
+                        AdRetryBackoff.delayForAttempt(consecutiveFailures)
+                    )
                 }
             }
         )
     }
 
     private fun showIfReady(activity: Activity) {
-        interstitialAd?.show(activity) ?: preload()
+        interstitialAd?.show(activity) ?: preloadWhenReady()
     }
 }
