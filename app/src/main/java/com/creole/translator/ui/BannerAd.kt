@@ -32,7 +32,8 @@ private val BANNER_AD_UNIT_ID = if (BuildConfig.DEBUG) TEST_BANNER_AD_UNIT_ID el
 // Adaptive anchored banner — pays significantly more than fixed BANNER (320x50)
 // and respects gesture navigation insets so ads don't sit in the swipe zone.
 //
-// AdMob "Site Behavior: Navigation" (Nov 8 and Nov 20 2026, sample version 1.1 only):
+// AdMob "Site Behavior: Navigation" (Nov 8 and Nov 20 2026, sample version 1.1 only;
+// again Dec 11 2026, see InterstitialAdManager for the 1.14 change):
 // ads must not sit where they could be mistaken for app navigation. The banner
 // lives in its own visually separate strip — 24dp clear gap above it, divider
 // on top, distinct background, 12dp gap above the ad — so it never reads as

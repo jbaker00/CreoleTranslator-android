@@ -63,7 +63,7 @@ class MainActivity : ComponentActivity() {
         val uri = intent?.data ?: return
         if (intent.action != Intent.ACTION_VIEW || uri.scheme != "creoletranslator") return
         AnalyticsManager.logDeepLinkOpen(uri.host ?: "")
-        if (uri.host == "phrasebook") viewModel.showPhrasebook()
+        if (uri.host == "phrasebook") viewModel.openPhrasebookFromLink()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,19 +78,29 @@ class MainActivity : ComponentActivity() {
         AnalyticsManager.init(this)
         AppAvailabilityManager.init(this)
 
-        // Predictive back is enabled via AndroidManifest android:enableOnBackInvokedCallback
-        // Handle system back to navigate between our Screen enum instead of exiting
-        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                when (viewModel.currentScreen.value) {
-                    Screen.HISTORY, Screen.SETTINGS, Screen.PHRASEBOOK -> viewModel.showMain()
-                    Screen.MAIN -> {
-                        isEnabled = false
-                        onBackPressedDispatcher.onBackPressed()
-                    }
-                }
+        // Predictive back is enabled via AndroidManifest android:enableOnBackInvokedCallback.
+        // System back returns to Main from History / Settings / Phrasebook. On Main
+        // the callback is off, so back leaves the app as usual. (Before 1.14 it
+        // turned itself off for good after the first back on Main; once Android
+        // kept the activity alive, back on Phrasebook then left the app.)
+        val backToMain = object : androidx.activity.OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() { viewModel.showMain() }
+        }
+        onBackPressedDispatcher.addCallback(this, backToMain)
+        lifecycleScope.launch {
+            viewModel.currentScreen.collect { backToMain.isEnabled = it != Screen.MAIN }
+        }
+
+        // A due interstitial shows only as the user changes screens. Before ads
+        // are initialized (consent pending) nothing can be due, and touching the
+        // lazy manager would load an ad too early.
+        viewModel.screenChangeGate = { proceed ->
+            if (ConsentManager.isAdsInitialized()) {
+                interstitialAdManager.showAtBreak(this, viewModel.isSpeaking.value, proceed)
+            } else {
+                proceed()
             }
-        })
+        }
 
         // UMP consent must be requested BEFORE MobileAds.initialize per Google
         requestConsentAndInitAds()
@@ -98,10 +108,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.interstitialEvent.collect {
-                    interstitialAdManager.translationCompleted(
-                        this@MainActivity,
-                        isSpeaking = viewModel.isSpeaking.value
-                    )
+                    interstitialAdManager.translationCompleted()
                 }
             }
         }
@@ -189,5 +196,11 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         interstitialAdManager.appBackgrounded()
+    }
+
+    override fun onDestroy() {
+        // The gate holds this activity; a rotated activity sets its own.
+        viewModel.screenChangeGate = null
+        super.onDestroy()
     }
 }
