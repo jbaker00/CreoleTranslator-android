@@ -166,8 +166,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Emitted after every successful translation; InterstitialAdManager decides
-    // whether an ad is actually due (interval, session cap, spacing).
+    // Emitted after every successful translation; InterstitialAdManager counts it.
+    // A due ad is shown only at the next screen change (see screenChangeGate).
     private val _interstitialEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val interstitialEvent: SharedFlow<Unit> = _interstitialEvent.asSharedFlow()
 
@@ -478,10 +478,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ── Navigation ───────────────────────────────────────────────────────────
 
-    fun showHistory() { _currentScreen.value = Screen.HISTORY; AnalyticsManager.logScreenView("history") }
-    fun showSettings() { _currentScreen.value = Screen.SETTINGS; AnalyticsManager.logScreenView("settings") }
-    fun showPhrasebook() { _currentScreen.value = Screen.PHRASEBOOK; AnalyticsManager.logScreenView("phrasebook") }
-    fun showMain() { _currentScreen.value = Screen.MAIN; AnalyticsManager.logScreenView("main") }
+    // Set by MainActivity: a screen change is the logical break where a due
+    // interstitial may show (never right as a translation appears). The gate
+    // always calls proceed exactly once. Cleared in MainActivity.onDestroy.
+    var screenChangeGate: ((proceed: () -> Unit) -> Unit)? = null
+
+    private fun goTo(screen: Screen, screenName: String) {
+        if (_currentScreen.value == screen) return
+        val proceed: () -> Unit = {
+            _currentScreen.value = screen
+            AnalyticsManager.logScreenView(screenName)
+        }
+        val gate = screenChangeGate
+        if (gate != null) gate(proceed) else proceed()
+    }
+
+    fun showHistory() = goTo(Screen.HISTORY, "history")
+    fun showSettings() = goTo(Screen.SETTINGS, "settings")
+    fun showPhrasebook() = goTo(Screen.PHRASEBOOK, "phrasebook")
+    fun showMain() = goTo(Screen.MAIN, "main")
+
+    /** creoletranslator://phrasebook — opening the app is not a break, so no ad. */
+    fun openPhrasebookFromLink() {
+        _currentScreen.value = Screen.PHRASEBOOK
+        AnalyticsManager.logScreenView("phrasebook")
+    }
 
     // ── History ──────────────────────────────────────────────────────────────
 

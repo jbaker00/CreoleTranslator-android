@@ -1,5 +1,6 @@
 package com.creole.translator.ui
 
+import androidx.activity.compose.BackHandler
 import com.creole.translator.ui.theme.appPalette
 import com.creole.translator.ui.theme.HeaderPink
 import androidx.compose.foundation.background
@@ -44,6 +45,7 @@ private val fallbackIcon: ImageVector = Icons.Default.Book
 fun PhrasebookScreen(viewModel: MainViewModel) {
     val isSpeaking by viewModel.isSpeaking.collectAsState()
     var direction by remember { mutableStateOf(TranslationDirection.ENGLISH_TO_CREOLE) }
+    BackHandler { viewModel.showMain() }
 
     Scaffold(
         topBar = {

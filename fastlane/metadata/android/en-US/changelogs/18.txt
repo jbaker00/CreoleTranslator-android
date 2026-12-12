@@ -1,0 +1,1 @@
+Ads now wait until you move between screens, so they never cover a translation. The Back button now always returns you to the main screen.

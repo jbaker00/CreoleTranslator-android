@@ -1,0 +1,1 @@
+Les publicités attendent maintenant que vous changiez d'écran, elles ne cachent donc plus jamais une traduction. Le bouton Retour vous ramène toujours à l'écran principal.

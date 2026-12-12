@@ -12,9 +12,16 @@ import com.creole.translator.BuildConfig
 import com.creole.translator.data.AnalyticsManager
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 
-// Shows an interstitial ad every INTERSTITIAL_INTERVAL successful translations,
-// capped per session and spaced by a minimum time gap so rapid translators
-// aren't hit with back-to-back full-screen ads. Mirrors iOS InterstitialAdManager.swift.
+// An interstitial becomes due every INTERSTITIAL_INTERVAL successful translations,
+// capped per session and spaced by a minimum time gap.
+//
+// 1.14 (AdMob "Site Behavior: Navigation", Dec 11 2026, third time): the ad is
+// no longer shown the moment a translation appears. AdMob's interstitial rules
+// forbid ads that pop up "right after a new page loads" or while the user is
+// absorbed in a task, and ask for them only at logical breaks. A due ad now
+// waits for the next screen change (Main <-> History / Phrasebook / Settings)
+// and is shown as that change happens, so the translation the user asked for
+// is never covered. Never on app open, deep link, or exit.
 class InterstitialAdManager(private val context: Context) {
 
     companion object {
@@ -36,6 +43,8 @@ class InterstitialAdManager(private val context: Context) {
     private var shownThisSession = 0
     private var lastShownAtMs: Long? = null
     private var backgroundedAtMs: Long? = null
+    // The screen change waiting on the ad that is being presented.
+    private var pendingProceed: (() -> Unit)? = null
 
     init { preload() }
 
@@ -51,31 +60,48 @@ class InterstitialAdManager(private val context: Context) {
         lastShownAtMs = null
     }
 
-    /**
-     * Call after each successful translation; shows an ad when due.
-     * Pass [isSpeaking] so an ad never covers a spoken translation —
-     * a skipped opportunity retries on the next translation.
-     */
-    fun translationCompleted(activity: Activity, isSpeaking: Boolean) {
+    /** Call after each successful translation. Only counts; never shows an ad. */
+    fun translationCompleted() {
         translationsSinceLastShow++
+    }
+
+    private val isDue: Boolean get() = translationsSinceLastShow >= INTERSTITIAL_INTERVAL
+
+    /**
+     * Call at a logical break: the user asked to change screens. Shows a due ad
+     * as the change happens, then runs [proceed] (the screen change itself).
+     * [proceed] always runs exactly once, ad or no ad. Pass [isSpeaking] so an
+     * ad never cuts off a spoken translation.
+     */
+    fun showAtBreak(activity: Activity, isSpeaking: Boolean, proceed: () -> Unit) {
+        if (pendingProceed != null || !isDue) {
+            proceed()
+            return
+        }
         val spacedOut = lastShownAtMs?.let {
             SystemClock.elapsedRealtime() - it >= MIN_MS_BETWEEN_SHOWS
         } ?: true
-        if (translationsSinceLastShow < INTERSTITIAL_INTERVAL ||
-            shownThisSession >= MAX_PER_SESSION ||
-            isSpeaking ||
-            !spacedOut
-        ) {
-            val reason = when {
-                translationsSinceLastShow < INTERSTITIAL_INTERVAL -> "interval"
-                shownThisSession >= MAX_PER_SESSION -> "max_per_session"
-                isSpeaking -> "is_speaking"
-                else -> "min_spacing"
-            }
-            AnalyticsManager.logInterstitialSkipped(reason)
+        val skipReason = when {
+            shownThisSession >= MAX_PER_SESSION -> "max_per_session"
+            isSpeaking -> "is_speaking"
+            !spacedOut -> "min_spacing"
+            interstitialAd == null -> "not_loaded"
+            else -> null
+        }
+        if (skipReason != null) {
+            AnalyticsManager.logInterstitialSkipped(skipReason)
+            if (interstitialAd == null) preload()
+            proceed()
             return
         }
-        showIfReady(activity)
+        pendingProceed = proceed
+        interstitialAd?.show(activity)
+    }
+
+    private fun runPendingProceed() {
+        val proceed = pendingProceed ?: return
+        pendingProceed = null
+        proceed()
     }
 
     private fun preload() {
@@ -90,17 +116,23 @@ class InterstitialAdManager(private val context: Context) {
                         // Count only when the ad actually reaches the screen, so a
                         // failed presentation doesn't burn a session slot.
                         override fun onAdShowedFullScreenContent() {
+                            val count = translationsSinceLastShow
                             shownThisSession++
                             translationsSinceLastShow = 0
-                            AnalyticsManager.logInterstitialShown(translationsSinceLastShow, shownThisSession)
                             lastShownAtMs = SystemClock.elapsedRealtime()
+                            AnalyticsManager.logInterstitialShown(count, shownThisSession)
+                            // The next screen loads behind the ad, so closing the
+                            // ad lands the user where they were going.
+                            runPendingProceed()
                         }
                         override fun onAdDismissedFullScreenContent() {
                             interstitialAd = null
+                            runPendingProceed()
                             preload()
                         }
                         override fun onAdFailedToShowFullScreenContent(error: AdError) {
                             interstitialAd = null
+                            runPendingProceed()
                             preload()
                         }
                     }
@@ -110,9 +142,5 @@ class InterstitialAdManager(private val context: Context) {
                 }
             }
         )
-    }
-
-    private fun showIfReady(activity: Activity) {
-        interstitialAd?.show(activity) ?: preload()
     }
 }
